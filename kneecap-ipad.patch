@@ -1,0 +1,331 @@
+diff --git a/apps/mobile/ios/App/App.xcodeproj/project.pbxproj b/apps/mobile/ios/App/App.xcodeproj/project.pbxproj
+index 105f9a2..c1379f1 100644
+--- a/apps/mobile/ios/App/App.xcodeproj/project.pbxproj
++++ b/apps/mobile/ios/App/App.xcodeproj/project.pbxproj
+@@ -462,7 +462,7 @@
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+ 				SWIFT_VERSION = 5.0;
+-				TARGETED_DEVICE_FAMILY = 1;
++				TARGETED_DEVICE_FAMILY = "1,2";
+ 			};
+ 			name = Debug;
+ 		};
+@@ -485,7 +485,7 @@
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "";
+ 				SWIFT_VERSION = 5.0;
+-				TARGETED_DEVICE_FAMILY = 1;
++				TARGETED_DEVICE_FAMILY = "1,2";
+ 			};
+ 			name = Release;
+ 		};
+diff --git a/apps/mobile/ios/App/App/NativeBridgePlugin+Media.swift b/apps/mobile/ios/App/App/NativeBridgePlugin+Media.swift
+index 70e09de..8191630 100644
+--- a/apps/mobile/ios/App/App/NativeBridgePlugin+Media.swift
++++ b/apps/mobile/ios/App/App/NativeBridgePlugin+Media.swift
+@@ -102,19 +102,11 @@ extension NativeBridgePlugin {
+             return
+         }
+ 
+-        let specDict = call.getObject("spec") ?? [:]
+-        let targetShortEdge = (specDict["targetHeight"] as? Int) ?? 540
+-        let shortGop = (specDict["shortGop"] as? Bool) ?? true
+-        // "short-GOP" per plan Amendment 4 / M4 item 4: near-all-intra for
+-        // scrub-friendly random access. 15 frames @ ~30fps is a ~0.5s max
+-        // seek-to-nearest-keyframe cost; `false` falls back to a
+-        // conventional GOP (still far shorter than typical camera output's
+-        // 1-2s GOPs) rather than disabling the mechanism entirely.
+-        let gopInterval = shortGop ? 15 : 90
+-
+-        // Resolves immediately — see the `pluginMethods` comment in
+-        // NativeBridgePlugin.swift for why. The real result streams via
+-        // "proxyProgress" events keyed by `assetId`.
++        // NO PROXY PREVIEW (iPad fork): never transcode a preview copy.
++        // The original custody file is the preview source at full quality;
++        // this method only extracts poster frames from the original and
++        // reports the original itself as the playable URI, so any legacy
++        // caller still gets a working, proxy-free result.
+         call.resolve(["accepted": true])
+ 
+         let stop = ImportStop()
+@@ -122,42 +114,19 @@ extension NativeBridgePlugin {
+         Task { [weak self] in
+             guard let self else { return }
+             do {
+-                self.emitProxyProgress(assetId: assetId, stage: "transcoding", fraction: 0)
+-
+-                let proxyURL = try MediaSandbox.proxyURL(assetId: assetId)
+-                let spec = ProxySpec(targetShortEdge: targetShortEdge, shortGopInterval: gopInterval)
+-                let result = try await ProxyTranscoder.transcode(
+-                    sourceURL: sourceURL,
+-                    outputURL: proxyURL,
+-                    spec: spec,
+-                    stopped: { stop.isStopped },
+-                    onProgress: { [weak self] fraction in
+-                        // `onProgress` fires on the transcoder's own
+-                        // dispatch queue, not necessarily main — Capacitor's
+-                        // `notifyListeners` is documented safe to call off
+-                        // main, but coalesce onto main anyway since this
+-                        // repo's other native->JS calls do.
+-                        DispatchQueue.main.async {
+-                            self?.emitProxyProgress(assetId: assetId, stage: "transcoding", fraction: fraction)
+-                        }
+-                    }
+-                )
+-
+-                self.emitProxyProgress(assetId: assetId, stage: "transcoding", fraction: 0.95)
++                self.emitProxyProgress(assetId: assetId, stage: "transcoding", fraction: 0.5)
+                 let thumbDir = try MediaSandbox.thumbnailDirectory(assetId: assetId)
+                 let thumbURLs = try await ThumbnailStripGenerator.generate(
+                     sourceURL: sourceURL,
+                     outputDirectory: thumbDir,
+                     count: 10
+                 )
+-
++                if stop.isStopped { throw CancellationError() }
+                 self.emitProxyProgress(
+                     assetId: assetId,
+                     stage: "done",
+                     fraction: 1,
+-                    proxyUri: result.outputURL.path,
+-                    proxyWidth: result.width,
+-                    proxyHeight: result.height,
++                    proxyUri: sourceURL.path,
+                     thumbnailUris: thumbURLs.map { $0.path }
+                 )
+             } catch {
+diff --git a/apps/mobile/scripts/check-ios-app.sh b/apps/mobile/scripts/check-ios-app.sh
+index d505797..37fde28 100755
+--- a/apps/mobile/scripts/check-ios-app.sh
++++ b/apps/mobile/scripts/check-ios-app.sh
+@@ -1,7 +1,7 @@
+ #!/usr/bin/env bash
+ # Checks a built kneecap App.app against the App Store items in the plan
+ # (CI: .github/workflows/mobile-ci.yml):
+-#   - iPhone only (UIDeviceFamily [1]), arm64 in UIRequiredDeviceCapabilities;
++#   - iPhone and iPad (UIDeviceFamily [1,2]), arm64 in UIRequiredDeviceCapabilities;
+ #   - ITSAppUsesNonExemptEncryption false (the app has no encryption of its own);
+ #   - no microphone usage string (the app never asks for it); a camera string for
+ #     Take Photo in a bug report;
+@@ -36,7 +36,7 @@ json() { plutil -extract "$1" json -o - "$PLIST" 2>/dev/null || echo "(missing)"
+ [ -f "$PLIST" ] || { echo "::error::$PLIST not found" >&2; exit 1; }
+ 
+ family="$(json UIDeviceFamily)"
+-[ "$family" = "[1]" ] || bad "UIDeviceFamily is $family, not [1] (iPhone only)"
++[ "$family" = "[1,2]" ] || bad "UIDeviceFamily is $family, not [1,2] (iPhone and iPad)"
+ caps="$(json UIRequiredDeviceCapabilities)"
+ [ "$caps" = '["arm64"]' ] || bad "UIRequiredDeviceCapabilities is $caps, not [\"arm64\"]"
+ encryption="$(plutil -extract ITSAppUsesNonExemptEncryption raw -o - "$PLIST" 2>/dev/null || echo "(missing)")"
+diff --git a/packages/editor-core/src/media/__tests__/native-import.test.ts b/packages/editor-core/src/media/__tests__/native-import.test.ts
+index b9b3eb1..a6d3b39 100644
+--- a/packages/editor-core/src/media/__tests__/native-import.test.ts
++++ b/packages/editor-core/src/media/__tests__/native-import.test.ts
+@@ -194,13 +194,13 @@ describe("importMediaFromNative", () => {
+ 		expect(result.failed).toHaveLength(0);
+ 		expect(result.imported).toHaveLength(1);
+ 		expect(result.imported[0]?.name).toBe("a1.mp4");
+-		expect(result.imported[0]?.url).toBe(`webview:///sandbox/Proxies/a1.mp4`);
++		expect(result.imported[0]?.url).toBe(`webview:///sandbox/Media/a1.mp4`); // no proxy: preview is the original
+ 		// It really landed in the engine's media list, not just the return value.
+ 		expect(editor.media.getAssets()).toHaveLength(1);
+ 		expect(editor.media.getAssets()[0]?.id).toBe(result.imported[0]?.id);
+ 	});
+ 
+-	test("a proxy that ends in \"error\" is routed to `failed`, not thrown, and does not add an asset", async () => {
++	test("no proxy is generated: a failing generateProxy is never called and the original imports", async () => {
+ 		const editor = EditorCore.getInstance();
+ 		const handle = makeHandle("bad1");
+ 		const source = fakeSource({
+@@ -220,14 +220,13 @@ describe("importMediaFromNative", () => {
+ 			allowMultiple: false,
+ 		});
+ 
+-		expect(result.imported).toHaveLength(0);
+-		expect(result.failed).toHaveLength(1);
+-		expect(result.failed[0]?.error).toBe("unsupported codec");
+-		expect(editor.media.getAssets()).toHaveLength(0);
+-		expect(notifications.some((n) => n.level === "error")).toBe(true);
++		expect(result.imported).toHaveLength(1);
++		expect(result.failed).toHaveLength(0);
++		expect(result.imported[0]?.url).toBe("webview:///sandbox/Media/bad1.mp4");
++		expect(editor.media.getAssets()).toHaveLength(1);
+ 	});
+ 
+-	test("generateProxy throwing mid-stream is caught, routed to `failed`, and doesn't abort the rest of the batch", async () => {
++	test("generateProxy is never called, so a throwing one cannot abort the batch", async () => {
+ 		const editor = EditorCore.getInstance();
+ 		const throwingHandle = makeHandle("throws1");
+ 		const okHandle = makeHandle("ok1");
+@@ -256,10 +255,8 @@ describe("importMediaFromNative", () => {
+ 			allowMultiple: true,
+ 		});
+ 
+-		expect(result.failed).toHaveLength(1);
+-		expect(result.failed[0]?.handle.id).toBe("throws1");
+-		expect(result.imported).toHaveLength(1);
+-		expect(result.imported[0]?.name).toBe("ok1.mp4");
++		expect(result.failed).toHaveLength(0);
++		expect(result.imported).toHaveLength(2);
+ 	});
+ 
+ 	// Report 7f9908ca: the app showed nothing when an import failed.
+@@ -291,7 +288,7 @@ describe("importMediaFromNative", () => {
+ 		]);
+ 	});
+ 
+-	test("a film that cannot be prepared: one message for the whole batch, and the good film comes in", async () => {
++	test("a film that cannot be loaded: one message for the whole batch, and both picked films come in", async () => {
+ 		const shown: string[] = [];
+ 		const result = await importMediaFromNative({
+ 			editor: EditorCore.getInstance(),
+@@ -311,8 +308,8 @@ describe("importMediaFromNative", () => {
+ 			allowMultiple: true,
+ 			onFault: (text) => shown.push(text),
+ 		});
+-		expect(result.imported).toHaveLength(1);
+-		expect(shown[0]).toStartWith("2 of 3 items were not imported. ");
++		expect(result.imported).toHaveLength(2);
++		expect(shown[0]).toStartWith("1 of 3 items was not imported. ");
+ 	});
+ 
+ 	test("a photo that the app cannot store: the person reads it, the clip does not only go away", async () => {
+@@ -381,14 +378,14 @@ describe("importMediaFromNative", () => {
+ 			onFault: (text) => shown.push(text),
+ 			onProgress: (p) => {
+ 				labels.push(`${p.fileName} ${p.stage}`);
+-				if (p.stage === "transcoding") p.cancel?.();
++				if (p.stage === "queued") p.cancel?.();
+ 			},
+ 		});
+ 		expect(result).toEqual({ imported: [], failed: [] });
+ 		expect(editor.media.getAssets()).toHaveLength(0);
+ 		expect(shown).toEqual([]);
+ 		expect(removed).toEqual(["done", "slow", "next"]);
+-		expect(labels.at(-1)).toBe("slow.mp4 transcoding"); // the cover says nothing new after Cancel
++		expect(labels.at(-1)).toBe("done.mp4 queued"); // the cover says nothing new after Cancel
+ 	});
+ 
+ 	test("Cancel while a film comes out of iCloud: the picker answers with nothing", async () => {
+diff --git a/packages/editor-core/src/media/native-import.ts b/packages/editor-core/src/media/native-import.ts
+index 93dadbc..37dfe82 100644
+--- a/packages/editor-core/src/media/native-import.ts
++++ b/packages/editor-core/src/media/native-import.ts
+@@ -86,6 +86,11 @@ export interface NativeMediaSource {
+ 		handle: NativeMediaHandle;
+ 		spec: { targetHeight: number; shortGop: boolean };
+ 	}): AsyncGenerator<NativeProxyProgress>;
++	/** Filmstrip/poster frames from the ORIGINAL (no proxy transcode). */
++	generateThumbnails?(params: {
++		handle: NativeMediaHandle;
++		spec: { count: number; maxEdgePx: number };
++	}): Promise<{ uris: string[] }>;
+ 	/** Only where the native side can stop an import (iPhone). Without it the cover has no Cancel. */
+ 	cancelImport?(): Promise<void>;
+ 	removeMedia?(params: { ids: string[] }): Promise<number>;
+@@ -258,7 +263,7 @@ export interface LoadMediaFromNativeParams {
+ 	source: NativeMediaSource;
+ 	kinds: MediaType[];
+ 	allowMultiple: boolean;
+-	/** Plan Amendment 4 default: 540p short edge, short-GOP on. */
++	/** Ignored: preview plays the original at full quality, no proxy is generated. Kept for call-site compatibility. */
+ 	proxySpec?: { targetHeight: number; shortGop: boolean };
+ 	/**
+ 	 * Fires as soon as the picker resolves and then on every native proxy
+@@ -304,7 +309,6 @@ export async function loadMediaFromNative({
+ 	source,
+ 	kinds,
+ 	allowMultiple,
+-	proxySpec = { targetHeight: 540, shortGop: true },
+ 	onProgress,
+ }: LoadMediaFromNativeParams): Promise<LoadedMedia> {
+ 	const loaded: LoadedMedia = {
+@@ -369,66 +373,33 @@ export async function loadMediaFromNative({
+ 		// between picker dismissal and the first "transcoding" event is
+ 		// exactly where the UI used to look dead.
+ 		report({ ...item, stage: "queued", fraction: 0 });
+-		let finalProxy: NativeProxyProgress | null = null;
+-
+-		// Images never enter the proxy transcode: the native pipeline is a
+-		// VIDEO transcoder (AVFoundation / Media3), and feeding it a still
+-		// fails with "Cannot Open … AVErrorFailedDependenciesKey=(Duration)"
+-		// (founder's iPhone, 2026-08-19 — every JPEG import died). The
+-		// web-fallback contract already states the rule for proxy-less kinds:
+-		// the proxy IS the source. The still is also its own thumbnail.
+-		// Audio takes the same rule (round 22's Files-picker import): the
+-		// native pipeline is a VIDEO transcoder; for proxy-less kinds the
+-		// proxy IS the source.
+-		if (handle.kind === "image" || handle.kind === "audio") {
+-			finalProxy = {
+-				assetId: handle.id,
+-				stage: "done",
+-				fraction: 1,
+-				proxyUri: handle.uri,
+-				thumbnailUris: handle.kind === "image" ? [handle.uri] : [],
+-			};
+-			report({ ...item, stage: "done", fraction: 1 });
+-		}
+ 
+-		try {
+-			if (!finalProxy) {
+-				for await (const progress of source.generateProxy({
++		// NO PROXY PREVIEW (iPad fork): the preview plays the ORIGINAL file
++		// at full source quality for every kind, video included. No native
++		// transcode runs on import; the asset's playback URI is the custody
++		// original itself, exactly like image/audio always were. Poster
++		// frames still come from the native thumbnail generator reading the
++		// original; a thumbnail failure never blocks the import.
++		let thumbnailUris: string[] = handle.kind === "image" ? [handle.uri] : [];
++		if (handle.kind === "video" && source.generateThumbnails) {
++			try {
++				const strip = await source.generateThumbnails({
+ 					handle,
+-					spec: proxySpec,
+-				})) {
+-					report({ ...item, stage: progress.stage, fraction: progress.fraction });
+-					if (progress.stage === "done" || progress.stage === "error") {
+-						finalProxy = progress;
+-					} else if (isCancelled) {
+-						// Cancel came before the native side had started this film.
+-						void source.cancelImport?.();
+-					}
+-				}
+-			}
+-		} catch (error) {
+-			const message = error instanceof Error ? error.message : String(error);
+-			loaded.failed.push({ handle, error: message });
+-			loaded.faults.push({ error: message });
+-			toast.error({
+-				message: `Couldn't process "${handle.fileName}"`,
+-				description: message,
+-			});
+-			continue;
+-		}
+-
+-		if (!finalProxy || finalProxy.stage === "error") {
+-			const message = finalProxy?.error ?? "proxy generation produced no result";
+-			loaded.failed.push({ handle, error: message });
+-			loaded.faults.push({ error: message, reason: finalProxy?.reason });
+-			if (!isCancelled) {
+-				toast.error({
+-					message: `Couldn't process "${handle.fileName}"`,
+-					description: message,
++					spec: { count: 10, maxEdgePx: 320 },
+ 				});
++				thumbnailUris = strip.uris;
++			} catch {
++				thumbnailUris = [];
+ 			}
+-			continue;
+ 		}
++		const finalProxy: NativeProxyProgress = {
++			assetId: handle.id,
++			stage: "done",
++			fraction: 1,
++			proxyUri: handle.uri,
++			thumbnailUris,
++		};
++		report({ ...item, stage: "done", fraction: 1 });
+ 
+ 		loaded.assets.push(
+ 			buildMediaAssetFromNativeImport({
