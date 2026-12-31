@@ -1,0 +1,107 @@
+name: kneecap unsigned IPA
+
+# Personal build of kneecap (MIT, fork of Blueturboguy07/kneecap),
+# exactly the original app. Applies kneecap-ipad.patch, which ONLY:
+# allows iPad install (device family 1,2) and removes proxy preview
+# (preview plays originals). Builds with the publik sign-in gate
+# OPTIONAL and no app token, so there is no sign-in wall. Packages
+# an UNSIGNED .ipa for SideStore to re-sign with a free Apple ID.
+# No App Store build, no secrets needed.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  build-unsigned-ipa:
+    name: Build unsigned IPA
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      PUBLIK_GATE_MODE: optional
+      PUBLIK_ALLOW_NO_TOKEN: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Apply minimal patch
+        run: |
+          set -euo pipefail
+          git apply --check kneecap-ipad.patch
+          git apply kneecap-ipad.patch
+          grep -n "TARGETED_DEVICE_FAMILY" apps/mobile/ios/App/App.xcodeproj/project.pbxproj
+          grep -n "PRODUCT_BUNDLE_IDENTIFIER" apps/mobile/ios/App/App.xcodeproj/project.pbxproj
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.2.18
+
+      - name: Install dependencies
+        run: bun install
+
+      - name: Build editor web bundle (gate optional, no token)
+        working-directory: apps/mobile
+        run: |
+          set -euo pipefail
+          bun run build
+          bash scripts/check-web-bundle.sh www optional
+
+      - name: Capacitor sync iOS
+        working-directory: apps/mobile
+        run: bunx cap sync ios
+
+      - name: Select Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
+
+      - name: Build unsigned Release app (iphoneos)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project apps/mobile/ios/App/App.xcodeproj \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            APP_STORE_BUILD="" \
+            build
+
+      - name: Verify iPad support and package IPA
+        run: |
+          set -euo pipefail
+          APP="$RUNNER_TEMP/DerivedData/Build/Products/Release-iphoneos/App.app"
+          test -d "$APP"
+          echo "UIDeviceFamily: $(plutil -extract UIDeviceFamily json -o - "$APP/Info.plist")"
+          echo "Bundle ID: $(plutil -extract CFBundleIdentifier raw -o - "$APP/Info.plist")"
+          echo "Display name: $(plutil -extract CFBundleDisplayName raw -o - "$APP/Info.plist")"
+          plutil -extract UIDeviceFamily json -o - "$APP/Info.plist" | grep -q '2' || {
+            echo "::error::UIDeviceFamily does not include 2 (iPad). The patch did not take effect."
+            exit 1
+          }
+          mkdir -p "$RUNNER_TEMP/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/Payload/"
+          (cd "$RUNNER_TEMP" && zip -qry "$GITHUB_WORKSPACE/kneecap-unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/kneecap-unsigned.ipa"
+
+      - name: Upload IPA as artifact (backup)
+        uses: actions/upload-artifact@v4
+        with:
+          name: kneecap-unsigned-ipa
+          path: kneecap-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA as GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="build-${{ github.run_number }}"
+          gh release create "$TAG" kneecap-unsigned.ipa \
+            --title "kneecap (unsigned IPA, build ${{ github.run_number }})" \
+            --notes "Unsigned personal build of kneecap (MIT), original app, iPad install allowed, no proxy preview, no sign-in wall. Install with SideStore/AltStore using your own free Apple ID."
